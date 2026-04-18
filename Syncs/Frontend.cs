@@ -1,233 +1,209 @@
-﻿using System;
-using System.Collections.Concurrent;
-using System.Collections.Generic;
-using System.Net.WebSockets;
-using System.Reflection;
-using System.Text;
+using System;
+using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
+using BepInEx.Configuration;
 using Kaleidoscopic.Core;
 using Kaleidoscopic.Syncs.Packets;
-using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
 
-namespace Kaleidoscopic.Syncs;
+namespace Kaleidoscopic.Syncs {
+    public static class Frontend {
+        private const byte MAGIC = 0x55;
 
-public static class Frontend {
-    private static ClientWebSocket _ws;
-    private static CancellationTokenSource _cts;
-    
-    private static bool _isReconnecting = false;
-    
-    // 标记是否为主动停止（默认设为 true，以便玩家中途开启配置时 Tick 能正确捕捉到）
-    private static bool _intentionalStop = true; 
+        private static UdpClient _udpClient;
+        private static CancellationTokenSource _cts;
+        private static bool _isReconnecting = false;
+        private static bool _intentionalStop = true;
 
-    // 动态从配置中读取 URL (支持热更改服务器地址)
-    public static string Url => $"ws://{GeneralConfigs.multiServer.Value}";
-
-    public static bool IsConnected => _ws != null && _ws.State == WebSocketState.Open;
-
-    public static void Start() {
-        if (!GeneralConfigs.multiEnabled.Value) {
-            info("多人联机在配置中未启用，跳过连接。");
-            _intentionalStop = true; // 确保状态正确，以便后续热更改可以开启
-            return;
-        }
-        
-        _intentionalStop = false;
-        _ = ConnectInternal();
-    }
-
-    private static async Task ConnectInternal() {
-        if (IsConnected) {
-            warning("已经尝试连接到服务器！");
-            return;
-        }
-
-        _ws = new ClientWebSocket();
-        _cts = new CancellationTokenSource();
-
-        try {
-            info($"正在连接至 {Url}...");
-            await _ws.ConnectAsync(new Uri(Url), _cts.Token);
-            info("WebSocket 连接成功。");
-            
-            _isReconnecting = false; 
-            _ = ReceiveLoop();
-        } catch (Exception e) {
-            error($"连接失败: {e.Message}");
-            HandleDisconnect(); // 首次连接失败，直接进入无限重连逻辑
-        }
-    }
-
-    public static async void Tick() {
-        // 【热更改支持】：每帧检测配置项启用状态
-        bool isEnabledConfig = GeneralConfigs.multiEnabled.Value;
-        if (isEnabledConfig && _intentionalStop) {
-            info("检测到配置热更改：多人联机已启用，正在启动...");
-            Start();
-            return; // 等待下一帧再处理队列
-        } else if (!isEnabledConfig && !_intentionalStop) {
-            info("检测到配置热更改：多人联机已禁用，正在断开...");
-            Stop();
-            return; // 直接中止发送
-        }
-
-        if (!IsConnected) return;
-
-        while (Dispatcher.TryGetPacketToSend(out ClientBoundPacket packet)) {
-            try {
-                string json = JsonConvert.SerializeObject(packet);
-                byte[] bytes = Encoding.UTF8.GetBytes(json);
-                await _ws.SendAsync(
-                    new ArraySegment<byte>(bytes),
-                    WebSocketMessageType.Text,
-                    true,
-                    _cts.Token
-                );
-            } catch (Exception e) {
-                error($"发送错误: {e.Message}");
-                HandleDisconnect(); 
-                break; 
+        public static string Url {
+            get {
+                ConfigEntry<string> multiServer = GeneralConfigs.multiServer;
+                return (multiServer != null ? multiServer.Value : null) ?? "";
             }
         }
-    }
 
-    private static async Task ReceiveLoop() {
-        byte[] buffer = new byte[8192];
-        try {
-            while (IsConnected && !_cts.Token.IsCancellationRequested) {
-                WebSocketReceiveResult result = await _ws.ReceiveAsync(new ArraySegment<byte>(buffer), _cts.Token);
+        public static bool IsConnected => _udpClient != null && _udpClient.Client != null && _udpClient.Client.Connected;
 
-                if (result.MessageType == WebSocketMessageType.Close) {
-                    info("服务器主动关闭连接。");
-                    break;
-                }
-
-                string json = Encoding.UTF8.GetString(buffer, 0, result.Count);
-
-                while (!result.EndOfMessage) {
-                    result = await _ws.ReceiveAsync(new ArraySegment<byte>(buffer), _cts.Token);
-                    json += Encoding.UTF8.GetString(buffer, 0, result.Count);
-                }
-
-                Dispatcher.received(json);
+        public static void Start() {
+            if (!GeneralConfigs.multiEnabled.Value) {
+                KLogger.info(new object[] { "多人联机在配置中未启用，跳过 UDP 连接。" });
+                _intentionalStop = true;
+                return;
             }
-        } catch (Exception e) {
-            if (!_cts.Token.IsCancellationRequested)
-                warning($"接收循环异常: {e.Message}");
-        } finally {
-            HandleDisconnect(); 
-        }
-    }
-
-    // 核心重连控制流 (已修复只连一次的 Bug)
-    private static async void HandleDisconnect() {
-        if (_intentionalStop) return; 
-
-        CleanUp(false);
-
-        if (!GeneralConfigs.multiRetry.Value) {
-            info("断线重连已在配置中禁用。");
-            return;
+            _intentionalStop = false;
+            ConnectInternal();
         }
 
-        // 闸门：防止同一时间多个断开异常触发多个重连循环
-        if (_isReconnecting) return; 
-        _isReconnecting = true;
-
-        // 【重连无限循环】：只要没连上、没被关停配置，就一直尝试
-        while (!_intentionalStop && GeneralConfigs.multiRetry.Value && !IsConnected) {
-            warning("网络已断开，将在 5 秒后尝试重连...");
-            await Task.Delay(5000);
-
-            // 延迟后【热更改支持】：玩家可能在等待的这 5 秒内关了配置
-            if (_intentionalStop || !GeneralConfigs.multiRetry.Value) {
-                break;
-            }
+        private static void ConnectInternal() {
+            if (IsConnected) return;
 
             try {
-                info($"正在尝试重新连接至 {Url}...");
-                _ws = new ClientWebSocket();
+                string targetUrl = string.IsNullOrEmpty(Url) ? "127.0.0.1:25560" : Url;
+                KLogger.info(new object[] { "正在初始化 UDP 通道至 " + targetUrl + "..." });
+                string[] parts = targetUrl.Split(':');
+                string host = parts[0];
+                int port = (parts.Length > 1) ? int.Parse(parts[1]) : 25560;
+
+                _udpClient = new UdpClient();
                 _cts = new CancellationTokenSource();
-                await _ws.ConnectAsync(new Uri(Url), _cts.Token);
-                
-                info("WebSocket 重连成功！");
-                _ = ReceiveLoop();
-                break; // 连上了，打破循环！
+                _udpClient.Connect(host, port);
+                KLogger.info(new object[] { "UDP 通道绑定成功，准备收发数据。" });
+                _isReconnecting = false;
+
+                // 在后台线程运行循环，避免警告 CS4014
+                _ = Task.Run(ReceiveLoop);
+                _ = Task.Run(SendLoop);
             } catch (Exception e) {
-                error($"重连失败: {e.Message}");
-                CleanUp(false); // 失败就彻底清理，然后继续下一次 while 循环
+                KLogger.error(new object[] { "UDP 初始化失败: " + e.Message });
+                HandleDisconnect();
             }
         }
 
-        // 循环结束（不论是连上了还是被关闭了），重置闸门
-        _isReconnecting = false;
-    }
+        private static async Task SendLoop() {
+            UdpClient client = _udpClient;
+            CancellationTokenSource cts = _cts;
+            if (client == null || cts == null) return;
 
-    public static void Stop() {
-        _intentionalStop = true;
-        CleanUp(true);
-        info("WebSocket 服务已手动停止。");
-    }
+            try {
+                await Task.Run(async () => {
+                    while (IsConnected && !cts.Token.IsCancellationRequested) {
+                        ClientBoundPacket packet = Dispatcher.TakePacketToSend(cts.Token);
+                        byte[] content = packet.Serialize();
+                        ushort totalLen = (ushort)(1 + content.Length);   // 类型ID(1) + 内容长度
+                        if (totalLen < content.Length + 1) // 溢出检查（内容超过 65534 字节会溢出）
+                        {
+                            KLogger.error(new object[] { "包总长度超过 65535，无法发送" });
+                            continue;
+                        }
+                        byte[] sendBuffer = new byte[1 + 2 + 1 + content.Length]; // 魔数1 + 长度2 + 类型ID1 + 内容
+                        int offset = 0;
+                        sendBuffer[offset++] = MAGIC;
+                        sendBuffer[offset++] = (byte)(totalLen >> 8);   // 高字节
+                        sendBuffer[offset++] = (byte)totalLen;          // 低字节
+                        sendBuffer[offset++] = packet.TypeId;
+                        if (content.Length > 0)
+                            Buffer.BlockCopy(content, 0, sendBuffer, offset, content.Length);
 
-    private static void CleanUp(bool normalClosure) {
-        if (_ws == null) return;
-
-        _cts?.Cancel();
-
-        if (normalClosure && _ws.State == WebSocketState.Open) {
-            try { 
-                _ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "Client stopping", CancellationToken.None); 
-            } catch { }
-        } else if (_ws.State != WebSocketState.Closed && _ws.State != WebSocketState.Aborted) {
-            _ws.Abort(); 
-        }
-
-        _ws.Dispose();
-        _ws = null;
-    }
-}
-
-public static class Dispatcher {
-    private static readonly ConcurrentQueue<ServerBoundPacket> sq = new();
-    private static readonly ConcurrentQueue<ClientBoundPacket> cq = new();
-    private static readonly Dictionary<string, Type> typeCache = new();
-
-    static Dispatcher() {
-        foreach (Type type in Assembly.GetExecutingAssembly().GetTypes()) {
-            if (typeof(ServerBoundPacket).IsAssignableFrom(type) && !type.IsAbstract) {
-                typeCache[type.Name] = type;
+                        await client.SendAsync(sendBuffer, sendBuffer.Length);
+                    }
+                }, cts.Token);
+            } catch (OperationCanceledException) { } catch (Exception e) {
+                if (!cts.Token.IsCancellationRequested) {
+                    KLogger.error(new object[] { "发送循环异常: " + e.Message });
+                    HandleDisconnect();
+                }
             }
         }
-    }
 
-    public static void received(string json) {
-        try {
-            JObject jo = JObject.Parse(json);
-            string className = jo["clazz"]?.ToString();
-            if (className != null && typeCache.TryGetValue(className, out Type targetType)) {
-                ServerBoundPacket packet = (ServerBoundPacket)JsonConvert.DeserializeObject(json, targetType);
-                if (packet != null) sq.Enqueue(packet);
+        private static async Task ReceiveLoop() {
+            UdpClient client = _udpClient;
+            CancellationTokenSource cts = _cts;
+            if (client == null || cts == null) return;
+
+            try {
+                while (IsConnected && !cts.Token.IsCancellationRequested) {
+                    UdpReceiveResult result = await client.ReceiveAsync();
+                    byte[] raw = result.Buffer;
+
+                    if (raw.Length < 4) continue;   // 最小长度：魔数1 + 长度2 + 类型ID1 = 4
+                    if (raw[0] != MAGIC) continue;
+
+                    ushort totalLen = (ushort)((raw[1] << 8) | raw[2]);   // 读取2字节大端序长度
+                    if (raw.Length < 3 + totalLen) continue;             // 3 = 魔数1 + 长度2
+
+                    byte typeId = raw[3];
+                    int contentLen = totalLen - 1;   // 扣除类型ID占用的1字节
+                    if (contentLen < 0) continue;
+                    byte[] content = new byte[contentLen];
+                    if (contentLen > 0)
+                        Buffer.BlockCopy(raw, 4, content, 0, contentLen); // 内容从索引4开始
+
+                    Dispatcher.Received(typeId, content);
+                }
+            } catch (ObjectDisposedException) { } catch (SocketException) {
+                if (!cts.Token.IsCancellationRequested)
+                    KLogger.warning(new object[] { "UDP 本地套接字异常，可能是网络中断。" });
+            } catch (Exception e) {
+                if (!cts.Token.IsCancellationRequested)
+                    KLogger.warning(new object[] { "接收循环异常: " + e.Message });
+            } finally {
+                if (!_intentionalStop && !cts.Token.IsCancellationRequested)
+                    HandleDisconnect();
             }
-        } catch (Exception e) {
-            error($"deserialize failed: {e.Message}");
         }
-    }
 
-    public static void send(ClientBoundPacket p) {
-        cq.Enqueue(p);
-    }
+        private static async void HandleDisconnect() {
+            if (_intentionalStop) return;
 
-    public static bool TryGetPacketToSend(out ClientBoundPacket p) {
-        return cq.TryDequeue(out p);
-    }
+            CleanUp();
 
-    public static void handleAll() {
-        while (sq.TryDequeue(out ServerBoundPacket packet)) {
-            // debug("there are "+sq.Count+" packets still in sq");
-            // debug("there are "+cq.Count+" packets still in cq");
-            packet.Process();
+            if (!GeneralConfigs.multiRetry.Value) {
+                KLogger.info(new object[] { "断线重连已在配置中禁用。" });
+                return;
+            }
+
+            if (_isReconnecting) return;
+            _isReconnecting = true;
+
+            while (!_intentionalStop && GeneralConfigs.multiRetry.Value && !IsConnected) {
+                KLogger.warning(new object[] { "UDP 套接字已失效，将在 5 秒后尝试重置通道..." });
+                await Task.Delay(5000);
+                if (_intentionalStop || !GeneralConfigs.multiRetry.Value) break;
+
+                try {
+                    string targetUrl = string.IsNullOrEmpty(Url) ? "127.0.0.1:25560" : Url;
+                    KLogger.info(new object[] { "正在尝试重新绑定至 " + targetUrl + "..." });
+                    string[] parts = targetUrl.Split(':');
+                    string host = parts[0];
+                    int port = (parts.Length > 1) ? int.Parse(parts[1]) : 25560;
+
+                    _udpClient = new UdpClient();
+                    _cts = new CancellationTokenSource();
+                    _udpClient.Connect(host, port);
+                    KLogger.info(new object[] { "UDP 通道重置成功！" });
+
+                    _ = Task.Run(ReceiveLoop);
+                    _ = Task.Run(SendLoop);
+                    break;
+                } catch (Exception e) {
+                    KLogger.error(new object[] { "通道重置失败: " + e.Message });
+                    CleanUp();
+                }
+            }
+
+            _isReconnecting = false;
+        }
+
+        public static void Stop() {
+            _intentionalStop = true;
+            CleanUp();
+            KLogger.info(new object[] { "UDP 服务已手动停止。" });
+        }
+
+        private static void CleanUp() {
+            if (_cts != null) {
+                try { _cts.Cancel(); } catch { }
+                _cts.Dispose();
+                _cts = null;
+            }
+            if (_udpClient != null) {
+                try { _udpClient.Close(); } catch { }
+                _udpClient.Dispose();
+                _udpClient = null;
+            }
+        }
+
+        public static void Tick() {
+            bool enabled = GeneralConfigs.multiEnabled.Value;
+            if (enabled && _intentionalStop) {
+                KLogger.info(new object[] { "检测到配置热更改：多人联机已启用，正在启动..." });
+                Start();
+            } else if (!enabled && !_intentionalStop) {
+                KLogger.info(new object[] { "检测到配置热更改：多人联机已禁用，正在断开..." });
+                Stop();
+            }
+
+            Dispatcher.handleAll();
         }
     }
 }
